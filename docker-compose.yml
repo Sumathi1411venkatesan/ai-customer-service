@@ -1,0 +1,40 @@
+# docker compose up --build    ->  customer app :8502, agent desk :8501, KPI dashboard :8503
+# The bank systems (:8100) are internal only, like a real core banking system.
+x-app: &app
+  build: .
+  env_file: .env                 # OPENAI_API_KEY lives here, never in the image or in Git
+  environment:
+    DATA_DIR: /data
+    BANK_URL: http://bank:8100
+  volumes:
+    - appdata:/data
+  depends_on:
+    bank:
+      condition: service_healthy
+
+services:
+  bank:
+    build: .
+    command: ["sh", "start.sh", "bank"]
+    env_file: .env
+    environment: {DATA_DIR: /data}
+    volumes: [appdata:/data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 10s
+      retries: 5
+  customer:
+    <<: *app
+    command: ["sh", "start.sh", "customer"]
+    ports: ["8502:8502"]
+  desk:
+    <<: *app
+    command: ["sh", "start.sh", "desk"]
+    ports: ["8501:8501"]
+  dashboard:
+    <<: *app
+    command: ["sh", "start.sh", "dashboard"]
+    ports: ["8503:8503"]
+
+volumes:
+  appdata:

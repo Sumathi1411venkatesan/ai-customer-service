@@ -1,0 +1,133 @@
+# AI Customer Service Platform on OpenShift (practice project, fictional data)
+#
+# Design note: this demo stores data in SQLite on one volume, so the four services run as
+# containers in ONE pod sharing that volume (replicas: 1). For production I would move data to
+# PostgreSQL and conversation memory to Redis, then run each service as its own Deployment with
+# several replicas and a HorizontalPodAutoscaler.
+#
+#   oc new-project ai-customer-service
+#   oc create secret generic openai --from-literal=OPENAI_API_KEY=<your key>     (never commit the key)
+#   oc new-build --name ai-cs --binary --strategy docker && oc start-build ai-cs --from-dir . --follow
+#   oc apply -f deploy/openshift/platform.yaml
+#   oc get routes
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-cs-config
+data:
+  DATA_DIR: /data
+  BANK_URL: http://localhost:8100          # bank systems stay inside the pod: no Route, not exposed
+  STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ai-cs-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-cs
+  labels: {app: ai-cs}
+spec:
+  replicas: 1                               # SQLite: one writer. See design note above.
+  strategy: {type: Recreate}                # RWO volume: stop the old pod before starting the new one
+  selector:
+    matchLabels: {app: ai-cs}
+  template:
+    metadata:
+      labels: {app: ai-cs}
+    spec:
+      securityContext:
+        runAsNonRoot: true                  # works with the restricted-v2 SCC: random UID, group 0
+        seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: ai-cs-data}
+      containers:
+        - name: bank
+          image: image-registry.openshift-image-registry.svc:5000/ai-customer-service/ai-cs:latest
+          args: ["sh", "start.sh", "bank"]
+          ports: [{containerPort: 8100}]
+          envFrom: [{configMapRef: {name: ai-cs-config}}, {secretRef: {name: openai}}]
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {httpGet: {path: /health, port: 8100}, initialDelaySeconds: 5, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /health, port: 8100}, initialDelaySeconds: 15, periodSeconds: 20}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {cpu: 500m, memory: 256Mi}}
+          securityContext: &sc {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+        - name: customer
+          image: image-registry.openshift-image-registry.svc:5000/ai-customer-service/ai-cs:latest
+          args: ["sh", "start.sh", "customer"]
+          ports: [{containerPort: 8502}]
+          envFrom: [{configMapRef: {name: ai-cs-config}}, {secretRef: {name: openai}}]
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {httpGet: {path: /_stcore/health, port: 8502}, initialDelaySeconds: 10, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /_stcore/health, port: 8502}, initialDelaySeconds: 30, periodSeconds: 20}
+          resources: {requests: {cpu: 200m, memory: 384Mi}, limits: {cpu: "1", memory: 768Mi}}
+          securityContext: *sc
+        - name: desk
+          image: image-registry.openshift-image-registry.svc:5000/ai-customer-service/ai-cs:latest
+          args: ["sh", "start.sh", "desk"]
+          ports: [{containerPort: 8501}]
+          envFrom: [{configMapRef: {name: ai-cs-config}}, {secretRef: {name: openai}}]
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {httpGet: {path: /_stcore/health, port: 8501}, initialDelaySeconds: 10, periodSeconds: 10}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: 500m, memory: 512Mi}}
+          securityContext: *sc
+        - name: dashboard
+          image: image-registry.openshift-image-registry.svc:5000/ai-customer-service/ai-cs:latest
+          args: ["sh", "start.sh", "dashboard"]
+          ports: [{containerPort: 8503}]
+          envFrom: [{configMapRef: {name: ai-cs-config}}, {secretRef: {name: openai}}]
+          volumeMounts: [{name: data, mountPath: /data}]
+          readinessProbe: {httpGet: {path: /_stcore/health, port: 8503}, initialDelaySeconds: 10, periodSeconds: 10}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: 500m, memory: 512Mi}}
+          securityContext: *sc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-cs
+spec:
+  selector: {app: ai-cs}
+  ports:
+    - {name: customer, port: 8502, targetPort: 8502}
+    - {name: desk, port: 8501, targetPort: 8501}
+    - {name: dashboard, port: 8503, targetPort: 8503}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: customer
+spec:
+  to: {kind: Service, name: ai-cs}
+  port: {targetPort: customer}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: agent-desk
+  annotations:
+    haproxy.router.openshift.io/ip_whitelist: 10.0.0.0/8     # staff tools: internal network only
+spec:
+  to: {kind: Service, name: ai-cs}
+  port: {targetPort: desk}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kpi-dashboard
+  annotations:
+    haproxy.router.openshift.io/ip_whitelist: 10.0.0.0/8
+spec:
+  to: {kind: Service, name: ai-cs}
+  port: {targetPort: dashboard}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+requests
+python-dotenv
+pydantic>=2
+openai
+numpy
+langgraph
+streamlit
